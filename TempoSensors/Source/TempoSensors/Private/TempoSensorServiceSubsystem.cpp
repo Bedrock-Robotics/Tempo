@@ -16,12 +16,30 @@
 #include "TempoWorldSettings.h"
 #include "TempoServer.h"
 
+#include "Algo/StableSort.h"
 #include "Components/SceneCaptureComponent.h"
+#include "HAL/IConsoleManager.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/LocalPlayer.h"
 #include "GameFramework/PlayerController.h"
 #include "Kismet/GameplayStatics.h"
 #include "NiagaraGpuComputeDispatchInterface.h"
+
+namespace
+{
+	TAutoConsoleVariable<bool> CVarTempoSensorsCaptureLidarsFirst(
+		TEXT("TempoSensors.CaptureLidarsFirst"),
+		false,
+		TEXT("Capture lidars before every other sensor in each frame. Captures otherwise run in UObject array order, ")
+		TEXT("which is neither creation nor attach order. A client that holds its next step for the lidar, whose latency ")
+		TEXT("budget is usually the tightest, then waits on the first render of the frame instead of the last."),
+		ECVF_Default);
+
+	bool IsLidar(const ITempoSensorInterface* Sensor)
+	{
+		return Sensor->GetMeasurementTypes().Contains(EMeasurementType::LIDAR_SCAN);
+	}
+}
 
 using SensorService = TempoSensors::SensorService;
 using SensorAsyncService = TempoSensors::SensorService::AsyncService;
@@ -149,6 +167,13 @@ void UTempoSensorServiceSubsystem::OnWorldTickEnd(UWorld* World, ELevelTick Tick
 	{
 		Sensors.Add(Sensor);
 	});
+	if (CVarTempoSensorsCaptureLidarsFirst.GetValueOnGameThread())
+	{
+		Algo::StableSort(Sensors, [](const ITempoSensorInterface* A, const ITempoSensorInterface* B)
+		{
+			return IsLidar(A) && !IsLidar(B);
+		});
+	}
 
 	// Poll the readbacks ahead of this frame's captures and behind each one. A fence that signals while
 	// the render thread works through the captures is then read back between them. Otherwise a client
