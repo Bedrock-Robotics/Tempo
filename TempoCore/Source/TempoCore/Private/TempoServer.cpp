@@ -256,6 +256,10 @@ void FTempoServer::Initialize()
 		Builder.RegisterService(Service.Value.Get());
 	}
 
+	// gRPC's default caps an incoming message at 4 MB, which a terrain height grid passes at about 700 x 700
+	// vertices. Clients already allow 1 GB in both directions, so lift the server's receive cap (-1 = no limit).
+	Builder.SetMaxReceiveMessageSize(-1);
+
 	Builder.SetDefaultCompressionLevel(CompressionLevelTogRPC(Settings->GetServerCompressionLevel()));
 
 	CompletionQueue.Reset(Builder.AddCompletionQueue().release());
