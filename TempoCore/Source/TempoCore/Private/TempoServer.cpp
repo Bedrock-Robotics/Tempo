@@ -133,6 +133,9 @@ namespace
 	// so a harness can tell this apart from any other early exit.
 	constexpr uint8 ServerStartFailureExitCode = 78;
 
+	// The largest message the server receives, the limit the generated C++ client sends with.
+	constexpr int32 MaxMessageSize = 1'000'000'000;
+
 	// Whether a server that cannot claim its endpoint should take the sim down with it.
 	//
 	// Only a packaged, headless sim: there is no window to put a warning in and usually nobody
@@ -257,6 +260,9 @@ void FTempoServer::Initialize()
 	}
 
 	Builder.SetDefaultCompressionLevel(CompressionLevelTogRPC(Settings->GetServerCompressionLevel()));
+	// gRPC's default 4 MB limit on a received message is smaller than some requests carry, such as a large terrain's
+	// heights. Match the limit the generated clients send with.
+	Builder.SetMaxReceiveMessageSize(MaxMessageSize);
 
 	CompletionQueue.Reset(Builder.AddCompletionQueue().release());
 	Server.Reset(Builder.BuildAndStart().release());
