@@ -6,8 +6,12 @@
 #include "HAL/CriticalSection.h"
 #include "TempoExposureHistogram.h"
 
+#include <atomic>
+
+class FRHICommandListImmediate;
 class FRHIGPUBufferReadback;
 class FTextureRenderTargetResource;
+class UCurveFloat;
 
 // A camera's light meter: the engine's exposure histogram of each capture's stitched HDR image,
 // read back and reduced to the engine's average scene luminance, tagged with the capture it measured.
@@ -53,8 +57,18 @@ public:
 	// Move out every measurement read back since the last call, oldest first.
 	void Consume(TArray<FMeasurement>& Out);
 
+	// Wait if necessary until every capture through CaptureId has been read back on the render thread,
+	// then move out every completed measurement through CaptureId, oldest first.
+	void ConsumeThrough(int64 CaptureId, int64 NewestCaptureId, TArray<FMeasurement>& Out);
+
 	// ComputeAverageLuminanceWithoutOutlier over a read-back histogram.
 	static bool AverageLuminance(const uint32* Histogram, const FSettings& Settings, float& OutLuminance);
+
+	// The exposure compensation the engine gives a view whose histogram averages AverageLuminance
+	// through its bias curve, baked to a LUT of NumSamples over [MinX, MaxX] and sampled with linear
+	// filtering (EyeAdaptationCommon), or evaluated directly when NumSamples is 0.
+	static float ExposureCompensationFromCurve(const UCurveFloat* Curve, float AverageLuminance, float LuminanceMax,
+		int32 NumSamples, float MinX, float MaxX);
 
 private:
 	struct FPending
@@ -62,14 +76,21 @@ private:
 		FRHIGPUBufferReadback* Readback = nullptr;
 		FMeasurement Measurement;
 		FSettings Settings;
+		uint32 EnqueuedFrame = 0;
 	};
 
 	// Read back every finished histogram, in order. Render thread.
 	void Poll_RenderThread(int64 NewestCaptureId);
 
+	// Synchronously read back every pending histogram through ThroughCaptureId. Render thread.
+	void ReadBack_RenderThread(FRHICommandListImmediate& RHICmdList, int64 ThroughCaptureId, int64 NewestCaptureId);
+
+	static int32 NumThrough(TConstArrayView<FMeasurement> Measurements, int64 CaptureId);
+
 	// Render thread only.
 	TArray<FPending> Pending;
 	TArray<FRHIGPUBufferReadback*> FreeReadbacks;
+	std::atomic<int64> ReadBackThroughCaptureId{ 0 };
 
 	// More in flight than this and a capture goes unmetered: the GPU is that far behind.
 	static constexpr int32 MaxPending = 8;

@@ -122,25 +122,21 @@ void UTempoSensorServiceSubsystem::OnWorldTickEnd(UWorld* World, ELevelTick Tick
 		}
 	}
 
-	// Niagara runs GPU particle simulation ticks only in a render that isn't a scene capture. With the
-	// main viewport off nothing renders but our captures, so the ticks queue until Niagara runs them on
-	// its own every fx.Niagara.Batcher.TickFlush.MaxQueuedFrames frames (3 by default), and GPU
-	// particles would hold still in the captures in between. Run them before this frame's captures.
-	// This frame's ticks are already queued: Niagara submits them in OnWorldPostActorTick.
-	if (bWorldRenderingDisabled)
+	// Niagara runs GPU particle simulation ticks only in a render that isn't a scene capture, and only
+	// after that render's opaque pass. With the main viewport off nothing renders but our captures; with
+	// it on, our captures run ahead of the main view so GPU particles would otherwise lag by one frame.
+	// Flush pending Niagara GPU ticks ahead of this frame's captures either way.
+	bool bAnyCapturePending = false;
+	ForEachActiveSensor([&bAnyCapturePending](ITempoSensorInterface* Sensor)
 	{
-		bool bAnyCapturePending = false;
-		ForEachActiveSensor([&bAnyCapturePending](ITempoSensorInterface* Sensor)
+		bAnyCapturePending |= Sensor->HasPendingCapture();
+	});
+	if (bAnyCapturePending)
+	{
+		if (FNiagaraGpuComputeDispatchInterface* NiagaraDispatch = FNiagaraGpuComputeDispatchInterface::Get(World))
 		{
-			bAnyCapturePending |= Sensor->HasPendingCapture();
-		});
-		if (bAnyCapturePending)
-		{
-			if (FNiagaraGpuComputeDispatchInterface* NiagaraDispatch = FNiagaraGpuComputeDispatchInterface::Get(World))
-			{
-				TRACE_CPUPROFILER_EVENT_SCOPE(TempoSensorsFlushNiagaraGpuTicks);
-				NiagaraDispatch->FlushPendingTicks_GameThread();
-			}
+			TRACE_CPUPROFILER_EVENT_SCOPE(TempoSensorsFlushNiagaraGpuTicks);
+			NiagaraDispatch->FlushPendingTicks_GameThread();
 		}
 	}
 
