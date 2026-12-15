@@ -1293,6 +1293,24 @@ bool UTempoCamera::SetCalibratedIntrinsics(const FIntPoint& InSizeXY, double Foc
 	return true;
 }
 
+void UTempoCamera::NotifyCameraCut(bool bSnapExposure)
+{
+	for (FTempoCameraTile& Tile : Tiles)
+	{
+		if (Tile.bActive)
+		{
+			Tile.bCameraCut = true;
+		}
+	}
+	if (bSnapExposure)
+	{
+		bHasValidSharedExposure = false;
+		ExposureMeterSeedCaptureId = ExposureMeterCaptureId;
+		bSnapExposurePending = true;
+		bWidenHistogramNextCapture = true;
+	}
+}
+
 void UTempoCamera::OnRenderCompleted()
 {
 	Super::OnRenderCompleted();
@@ -1872,6 +1890,29 @@ bool UTempoCamera::PrepareCapture(FTempoCameraPreparedCapture& P)
 		}
 	}
 	bWasSingleTileFastPath = bSingleTileFastPath;
+
+	// If NotifyCameraCut(bSnapExposure=true) ran before the previous capture, synchronously consume
+	// that capture's already-submitted wide-range histogram now so this capture's tiles render with
+	// the exact snapped exposure instead of lagging 2+ async frames behind.
+	if (!bSingleTileFastPath && bSnapExposurePending && ExposureMeterCaptureId > ExposureMeterSeedCaptureId)
+	{
+		const float PrevBias = SharedExposureBias;
+		UpdateSharedExposure(/*bSingleTileFastPath=*/ false, nullptr, /*bSyncConsumeLatest=*/ true);
+		if (bHasValidSharedExposure)
+		{
+			bSnapExposurePending = false;
+			if (FMath::Abs(SharedExposureBias - PrevBias) > 1.5f)
+			{
+				for (FTempoCameraTile& Tile : Tiles)
+				{
+					if (Tile.bActive)
+					{
+						Tile.bCameraCut = true;
+					}
+				}
+			}
+		}
+	}
 
 	// Per-tile geometry (TileDestOffset, TileOutputSizeXY) is in 1× output pixels; the atlas RT
 	// is sized at K× output. Round each ViewRect *edge* through K so adjacent tiles' rects share
@@ -2918,7 +2959,7 @@ void UTempoCamera::ApplyTileExposureSettings(FTempoCameraTile& Tile) const
 	PP.AutoExposureBiasCurve = nullptr;
 }
 
-void UTempoCamera::UpdateSharedExposure(bool bSingleTileFastPath, FTempoCameraTile* SingleActiveTile)
+void UTempoCamera::UpdateSharedExposure(bool bSingleTileFastPath, FTempoCameraTile* SingleActiveTile, bool bSyncConsumeLatest)
 {
 	const UWorld* World = GetWorld();
 	if (!World)
@@ -2969,7 +3010,9 @@ void UTempoCamera::UpdateSharedExposure(bool bSingleTileFastPath, FTempoCameraTi
 	// capture's render. This can still wait for the render thread to meter the previous capture, which
 	// reads back the one before it.
 	TArray<FTempoCameraExposureMeter::FMeasurement> Measurements;
-	ExposureMeter->ConsumeThrough(ExposureMeterCaptureId - 1, ExposureMeterCaptureId, Measurements);
+	// After NotifyCameraCut(bSnapExposure) the previous capture's reading is waited for too
+	// (bSyncConsumeLatest), so this capture renders at the exposure of the scene it was cut to.
+	ExposureMeter->ConsumeThrough(bSyncConsumeLatest ? ExposureMeterCaptureId : ExposureMeterCaptureId - 1, ExposureMeterCaptureId, Measurements);
 
 	// GetEyeAdaptationParameters + EyeAdaptationCommon: clamp the metered luminance to the configured
 	// range, adapt toward it, and expose so that it lands on middle grey times the compensation.
@@ -3047,7 +3090,19 @@ void UTempoCamera::UpdateSharedExposure(bool bSingleTileFastPath, FTempoCameraTi
 	// which one it reflects depends on GPU timing. Only the curve is divided out: anything else that
 	// moves the proxy off its pin is not. That includes r.ExposureOffset, which the engine adds to
 	// every view's bias: it brightens the output once, as it does a single-tile camera's.
-	const float ProxyGain = GetExposureCompensationFromCurve(AE.BiasCurve, MeteredLuminance, LuminanceMax);
+	float ProxyGain = GetExposureCompensationFromCurve(AE.BiasCurve, MeteredLuminance, LuminanceMax);
+	if (bSyncConsumeLatest && AE.BiasCurve)
+	{
+		// A camera-cut snap moves the bias far from the one the metered capture rendered with, so the
+		// metered image's gain is not the gain of the capture this bias will render. Solve for the
+		// proxy's gain at the stitched luminance that capture will have (fixed point).
+		ProxyGain = 1.0f;
+		for (int32 Iter = 0; Iter < 3; ++Iter)
+		{
+			const float ExpectedStitchedLuminance = SceneLuminance * ExposureScale / FMath::Max(ProxyGain, 0.0001f);
+			ProxyGain = GetExposureCompensationFromCurve(AE.BiasCurve, ExpectedStitchedLuminance, LuminanceMax);
+		}
+	}
 
 	SharedExposureBias = BiasFromTileExposure(ExposureScale / ProxyGain);
 }
@@ -3080,6 +3135,12 @@ void UTempoCamera::EnqueueExposureMeter()
 	// EV100ToLog2: a brightness in EV100 is the log2 luminance above LuminanceMax.
 	Settings.Histogram.HistogramLogMax = bExtended ? AE.HistogramLogMax + FMath::Log2(LuminanceMax) : AE.HistogramLogMax;
 	Settings.Histogram.HistogramLogMin = bExtended ? AE.HistogramLogMin + FMath::Log2(LuminanceMax) : AE.HistogramLogMin;
+	if (bWidenHistogramNextCapture)
+	{
+		bWidenHistogramNextCapture = false;
+		Settings.Histogram.HistogramLogMin = FMath::Min(Settings.Histogram.HistogramLogMin, -13.0f);
+		Settings.Histogram.HistogramLogMax = FMath::Max(Settings.Histogram.HistogramLogMax, 13.0f);
+	}
 
 	static const IConsoleVariable* BlackInfluenceCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.EyeAdaptation.BlackHistogramBucketInfluence"));
 	Settings.Histogram.BlackBucketInfluence = BlackInfluenceCVar ? BlackInfluenceCVar->GetFloat() : 0.0f;

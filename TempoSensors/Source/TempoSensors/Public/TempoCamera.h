@@ -399,6 +399,17 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Tempo")
 	bool SetCalibratedIntrinsics(const FIntPoint& InSizeXY, double FocalLength, const FVector2D& PrincipalPoint, const FTempoLensParameters& InLensParameters);
 
+	/**
+	 * Signal a discontinuous camera/scene cut (e.g. teleporting the rig or jumping time of day).
+	 * Marks every active tile with bCameraCut so TSR, Lumen, and volumetric fog discard stale temporal
+	 * history uniformly across all tiles (preventing disocclusion seams at tile boundaries).
+	 * When bSnapExposure is true, also resets the multi-tile shared exposure controller so the next
+	 * capture meters with a wide dynamic range and snaps exposure synchronously ahead of the following
+	 * capture instead of adapting slowly over many frames.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "Tempo")
+	void NotifyCameraCut(bool bSnapExposure = true);
+
 	// Begin ITempoSensorInterface
 	virtual TOptional<TFuture<void>> SendMeasurements() override;
 	virtual bool HasPendingMeasurementRequests() const override;
@@ -832,6 +843,12 @@ protected:
 	int64 ExposureMeterCaptureId = 0;
 	int64 ExposureMeterSeedCaptureId = 0;
 
+	// One-shot flags set by NotifyCameraCut(bSnapExposure=true): the first capture after the cut
+	// meters with a wide [-13, +13] EV histogram range, and the second capture synchronously consumes
+	// that reading before rendering its tiles so exposure snaps in 1 frame with zero async lag.
+	bool bSnapExposurePending = false;
+	bool bWidenHistogramNextCapture = false;
+
 	// Queue the stitched HDR image just drawn for metering, tagged with the bias it rendered with.
 	void EnqueueExposureMeter();
 
@@ -839,7 +856,8 @@ protected:
 	// light meter's readings through the capture before the previous one, or after a fast path
 	// capture, seeded from the tile's own auto exposure so a later switch into the multi-tile path
 	// starts at the exposure the scene already has.
-	void UpdateSharedExposure(bool bSingleTileFastPath, FTempoCameraTile* SingleActiveTile);
+	// bSyncConsumeLatest: also wait for and take the previous capture's reading (camera-cut snap).
+	void UpdateSharedExposure(bool bSingleTileFastPath, FTempoCameraTile* SingleActiveTile, bool bSyncConsumeLatest = false);
 
 	// Push the per-tile exposure settings (manual method at the shared bias, no physical camera,
 	// no bias curve) onto a tile's post-process settings.
